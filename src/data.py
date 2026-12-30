@@ -119,3 +119,78 @@ def recording_overlap(ids, parts):
         shared = set(a).intersection(b)
         rows.append([left, right, len(shared), a.isin(shared).sum(), b.isin(shared).sum()])
     return pd.DataFrame(rows, columns=['left', 'right', 'recordings', 'rows_left', 'rows_right'])
+
+
+def _check_partition(parts, expected):
+    """Exige cobertura exata dos índices, sem repetições."""
+    actual = np.concatenate(list(parts.values()))
+    if len(np.unique(actual)) != len(actual) or not np.array_equal(np.sort(actual), np.sort(expected)):
+        raise ValueError('Missing, overlapping or unexpected indices')
+
+
+def stratified_split(y, seed=42):
+    """Divide cada classe em 70/15/15 e devolve índices globais em três vetores."""
+    y = np.asarray(y).ravel()
+    rng = np.random.default_rng(seed)
+    parts = {'train': [], 'validation': [], 'test': []}
+    for label in np.unique(y):
+        indices = rng.permutation(np.flatnonzero(y == label))
+        n_train = round(0.7 * len(indices))
+        n_val = (len(indices) - n_train) // 2
+        if n_val == 0:
+            raise ValueError('Too few observations for a stratified split')
+        chunks = np.split(indices, [n_train, n_train + n_val])
+        for name, chunk in zip(parts, chunks):
+            parts[name].append(chunk)
+    result = {name: rng.permutation(np.concatenate(chunks)) for name, chunks in parts.items()}
+    _check_partition(result, np.arange(len(y)))
+    return result
+
+
+def stratified_folds(y, train_indices, k=5, seed=42):
+    """Cria k pares treino/validação usando apenas índices globais de treino."""
+    y = np.asarray(y).ravel()
+    train = np.asarray(train_indices)
+    if (train.ndim != 1 or train.size == 0 or train.dtype.kind not in 'iu'
+            or np.any((train < 0) | (train >= len(y)))
+            or not isinstance(k, (int, np.integer)) or k < 2 or k > train.size):
+        raise ValueError('Invalid indices or k')
+    _check_partition({'train': train}, train)
+    rng = np.random.default_rng(seed)
+    buckets = [[] for _ in range(k)]
+    offset = 0
+    for label in np.unique(y[train]):
+        indices = rng.permutation(train[y[train] == label])
+        if len(indices) < k:
+            raise ValueError('Need at least k training observations per class')
+        # Mesma distribuição circular e ordem de baralhamento de tuning.stratified_kfold.
+        for j in range(k):
+            buckets[(j + offset) % k].append(indices[j::k])
+        offset = (offset + len(indices)) % k
+    folds = []
+    for bucket in buckets:
+        val = rng.permutation(np.concatenate(bucket))
+        fit = rng.permutation(train[~np.isin(train, val)])
+        fold = {'train': fit, 'validation': val}
+        _check_partition(fold, train)
+        folds.append(fold)
+    _check_partition({i: f['validation'] for i, f in enumerate(folds)}, train)
+    return folds
+
+
+def split_counts(y, parts):
+    """Devolve uma tabela de contagens por classe e subconjunto."""
+    y = np.asarray(y).ravel()
+    counts = {name: np.bincount(y[idx], minlength=y.max() + 1) for name, idx in parts.items()}
+    table = pd.DataFrame(counts).T
+    table['total'] = table.sum(axis=1)
+    return table
+
+
+def class_weights(y_train, n_classes=None):
+    """Devolve w[c] = n / (K n_c) para rótulos consecutivos a partir de zero."""
+    y = np.asarray(y_train).ravel()
+    counts = np.bincount(y, minlength=n_classes or 0)
+    if len(y) == 0 or np.any(counts == 0) or (n_classes is not None and len(counts) != n_classes):
+        raise ValueError('Every training class must be represented')
+    return len(y) / (len(counts) * counts)
