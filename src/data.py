@@ -111,14 +111,19 @@ def inspect_data(frame, y, dataset):
 
 
 def recording_overlap(ids, parts):
-    """Conta gravações partilhadas e segmentos afetados em cada par de subconjuntos."""
-    groups = ids['FileName'].str.strip().str.lower()
+    """Conta gravações comuns e segmentos com sobreposição temporal positiva."""
+    data = ids.assign(FileName=ids['FileName'].str.strip().str.lower())
     rows = []
     for left, right in combinations(parts, 2):
-        a, b = groups.iloc[parts[left]], groups.iloc[parts[right]]
-        shared = set(a).intersection(b)
-        rows.append([left, right, len(shared), a.isin(shared).sum(), b.isin(shared).sum()])
-    return pd.DataFrame(rows, columns=['left', 'right', 'recordings', 'rows_left', 'rows_right'])
+        a, b = data.iloc[parts[left]], data.iloc[parts[right]]
+        pairs = a.merge(b, on='FileName')
+        # Os segmentos [b,e) cruzam-se se cada início preceder o outro fim.
+        overlap = pairs[(pairs.b_x < pairs.e_y) & (pairs.b_y < pairs.e_x)]
+        rows.append([left, right, pairs.FileName.nunique(), pairs.SegFile_x.nunique(),
+                     pairs.SegFile_y.nunique(), overlap.SegFile_x.nunique(),
+                     overlap.SegFile_y.nunique(), len(overlap)])
+    return pd.DataFrame(rows, columns=['left', 'right', 'recordings', 'rows_left', 'rows_right',
+                                       'overlap_left', 'overlap_right', 'overlap_pairs'])
 
 
 def _check_partition(parts, expected):
@@ -260,7 +265,10 @@ def prepare_fold(train, validation, *, dataset):
 def prepare_split(frame, y, parts, dataset):
     """Prepara treino e validação. O teste fica de fora até à avaliação final."""
     tr, va = parts['train'], parts['validation']
-    _check_partition({'train': tr, 'validation': va}, np.union1d(tr, va))
+    if 'test' in parts:
+        _check_partition(parts, np.arange(len(y)))
+    else:
+        _check_partition(parts, np.union1d(tr, va))
     state = fit_preprocessor(frame.iloc[tr], dataset)
     labels = np.asarray(y).ravel()
     k = len(CLASS_NAMES[dataset])

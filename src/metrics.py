@@ -173,6 +173,17 @@ def evaluate(y, probabilities, threshold=0.5, logits=None):
     return result
 
 
+def epoch_equivalents(samples_processed, n_train, extra_full_gradients=0):
+    """Conta por intervalo os exemplos e gradientes completos adicionais, e acumula."""
+    samples = np.asarray(samples_processed, dtype=float)
+    extra = np.asarray(extra_full_gradients, dtype=float)
+    if (samples.ndim != 1 or not np.isfinite(n_train) or n_train <= 0 or np.any(samples < 0) or np.any(extra < 0)
+            or not np.isfinite(samples).all() or not np.isfinite(extra).all()
+            or (extra.ndim and extra.shape != samples.shape)):
+        raise ValueError('Invalid gradient work per interval')
+    return np.cumsum(samples / n_train + extra)
+
+
 def validation_record(job, history, seconds, gradient_evaluations, y_validation=None,
                       probabilities=None, weights=None, failure=None, diverged=False):
     """Guarda uma execução e fixa decisões usando as previsões do melhor estado."""
@@ -216,7 +227,8 @@ def validation_record(job, history, seconds, gradient_evaluations, y_validation=
         record['validation_metrics'] = evaluate(y_validation, probabilities)
         record['validation_macro_f1'] = record['validation_metrics']['macro_f1']
     if job['dataset'] == 'bank' and job['phase'] != 'tuning':
-        record['threshold'] = select_threshold(y_validation, probabilities)
+        p = np.asarray(probabilities)
+        record['threshold'] = select_threshold(y_validation, p[:, -1] if p.ndim == 2 else p)
     return record
 
 
@@ -228,5 +240,6 @@ def score_frozen_run(record, y, probabilities, logits, *, decisions_fixed=False)
     results = {'default': evaluate(y, probabilities, logits=logits)}
     if record['dataset'] == 'bank':
         results['tuned'] = evaluate(y, probabilities, record['threshold'], logits)
-        record['scores'] = np.asarray(probabilities).ravel().copy()
+        p = np.asarray(probabilities)
+        record['scores'] = (p[:, -1] if p.ndim == 2 else p).copy()
     record['metrics'] = results
