@@ -133,11 +133,17 @@ def stratified_split(y, seed=42):
     y = np.asarray(y).ravel()
     rng = np.random.default_rng(seed)
     parts = {'train': [], 'validation': [], 'test': []}
-    for label in np.unique(y):
+    # Distribuir os restos pelos maiores resíduos evita acumular arredondamentos.
+    labels, counts = np.unique(y, return_counts=True)
+    quotas = 0.7 * counts
+    sizes = np.floor(quotas).astype(int)
+    extra = round(0.7 * len(y)) - sizes.sum()
+    sizes[np.argsort(sizes - quotas, kind='stable')[:extra]] += 1
+    remainder = 0
+    for label, n_train in zip(labels, sizes):
         indices = rng.permutation(np.flatnonzero(y == label))
-        n_train = round(0.7 * len(indices))
-        n_val = (len(indices) - n_train) // 2
-        if n_val == 0:
+        n_val, remainder = divmod(len(indices) - n_train + remainder, 2)
+        if n_val == 0 or n_train + n_val >= len(indices):
             raise ValueError('Too few observations for a stratified split')
         chunks = np.split(indices, [n_train, n_train + n_val])
         for name, chunk in zip(parts, chunks):
@@ -194,3 +200,73 @@ def class_weights(y_train, n_classes=None):
     if len(y) == 0 or np.any(counts == 0) or (n_classes is not None and len(counts) != n_classes):
         raise ValueError('Every training class must be represented')
     return len(y) / (len(counts) * counts)
+
+
+def _feature_blocks(frame, dataset):
+    """Separa as variáveis contínuas, os indicadores e as categorias antes do ajuste."""
+    clean = _clean_inputs(frame.drop(columns='duration', errors='ignore'), dataset)
+    if dataset == 'ctg':
+        return clean, pd.DataFrame(index=clean.index), pd.DataFrame(index=clean.index)
+    categories = clean[list(BANK_LEVELS)].fillna('unknown')
+    numeric = clean.drop(columns=list(BANK_LEVELS))
+    # A falta de contacto anterior tem significado próprio. Não equivale a -1 dias.
+    flags = pd.DataFrame({'never_contacted': numeric.pdays.eq(-1).astype(float)})
+    numeric['pdays'] = numeric.pdays.mask(numeric.pdays == -1)
+    # O saldo pode ser negativo. Comprimir as caudas sem perder o sinal.
+    numeric['balance'] = np.sign(numeric.balance) * np.log1p(numeric.balance.abs())
+    for col in ['campaign', 'previous']:
+        numeric[col] = np.log1p(numeric[col])
+    return numeric, flags, categories
+
+
+def fit_preprocessor(train, dataset):
+    """Ajusta imputação, standardização e níveis one-hot apenas no treino."""
+    numeric, flags, categories = _feature_blocks(train, dataset)
+    if train.empty:
+        raise ValueError('Empty training data')
+    medians = numeric.median().fillna(0.0)
+    filled = numeric.fillna(medians)
+    std = filled.std(ddof=0)
+    levels = {col: sorted(categories[col].unique()) for col in categories}
+    names = list(numeric) + list(flags)
+    names += [f'{col}={value}' for col in levels for value in levels[col]]
+    return {'dataset': dataset, 'medians': medians, 'mean': filled.mean(),
+            'scale': std.mask(std == 0, 1.0), 'levels': levels, 'names': names,
+            'skewness': pd.DataFrame({'raw': train[list(numeric)].apply(
+                pd.to_numeric, errors='coerce').skew(), 'prepared': filled.skew()})}
+
+
+def transform(frame, state):
+    """Aplica o estado fixo e devolve X float64 (n,d), sem ajustar estatísticas."""
+    numeric, flags, categories = _feature_blocks(frame, state['dataset'])
+    scaled = (numeric.fillna(state['medians']) - state['mean']) / state['scale']
+    blocks = [scaled.to_numpy(), flags.to_numpy()]
+    for col, levels in state['levels'].items():
+        # Uma categoria inédita gera zeros em todo o bloco desta variável.
+        values = categories[col].to_numpy()[:, None]
+        blocks.append(values == np.asarray(levels)[None, :])
+    x = np.column_stack(blocks).astype(np.float64)
+    if not np.isfinite(x).all():
+        raise ValueError('Non-finite transformed data')
+    return x
+
+
+def prepare_fold(train, validation, *, dataset):
+    """Callback para tuning, ajustado exclusivamente às linhas de treino do fold."""
+    state = fit_preprocessor(train, dataset)
+    return transform(train, state), transform(validation, state)
+
+
+def prepare_split(frame, y, parts, dataset):
+    """Prepara treino e validação. O teste fica de fora até à avaliação final."""
+    tr, va = parts['train'], parts['validation']
+    _check_partition({'train': tr, 'validation': va}, np.union1d(tr, va))
+    state = fit_preprocessor(frame.iloc[tr], dataset)
+    labels = np.asarray(y).ravel()
+    k = len(CLASS_NAMES[dataset])
+    result = {'state': state, 'weights': class_weights(labels[tr], k)}
+    for name, idx in [('train', tr), ('validation', va)]:
+        target = labels[idx]
+        result[name] = {'X': transform(frame.iloc[idx], state), 'y': target,
+                        'Y': target[:, None].astype(float) if k == 2 else np.eye(k)[target]}
+    return result
