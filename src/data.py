@@ -373,3 +373,12 @@ def decode_runs(text):
     import json
 
     return json.loads(gzip.decompress(base64.b64decode(text)))
+
+
+def prepare_test(frame, y, parts, state, *, decisions_fixed=False):
+    """Transforma o teste uma única vez para partilha pelos modelos já fixados."""
+    if not decisions_fixed:
+        raise ValueError('Freeze preprocessing, models, epochs and thresholds first')
+    _check_partition(parts, np.arange(len(y)))
+    idx = parts['test']
+    return {'X': transform(frame.iloc[idx], state), 'y': np.asarray(y)[idx]}
