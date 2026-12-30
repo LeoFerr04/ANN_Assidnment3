@@ -32,6 +32,19 @@ class PortableDataTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 d.stratified_folds(y, invalid)
 
+    def test_invalid_positions(self):
+        """Rejeita índices fracionários ou fora do conjunto e rótulos desalinhados."""
+        frame = pd.DataFrame(index=range(5))
+        y = np.arange(5) % 2
+        for invalid in [[-1], [1.5], [5], [False], [0]]:
+            with self.assertRaises(ValueError):
+                d.prepare_split(frame, y, {'train': [0, 1], 'validation': invalid}, 'bank')
+        parts = {'train': [0, 1], 'validation': [2], 'test': [3, 4]}
+        with self.assertRaises(ValueError):
+            d.prepare_split(frame, np.eye(2)[y], parts, 'bank')
+        with self.assertRaises(ValueError):
+            d.prepare_test(frame.iloc[:-1], y, parts, {}, decisions_fixed=True)
+
     def test_fold_preparation(self):
         """As categorias e médias da validação não entram no ajuste."""
         train = pd.DataFrame({key: levels.split()[0] for key, levels in d.BANK_LEVELS.items()},

@@ -131,6 +131,8 @@ class IntegrationTests(unittest.TestCase):
         for job in jobs:
             job['failed'] = job['learning_rate'] < .00011 and job['seed'] < 34
             job['validation_ce'] = np.inf if job['failed'] else job['learning_rate']
+            if not job['failed']:
+                job['n_validation'] = 100
         selected, _ = d.select_learning_rates(d.decode_runs(d.encode_runs(jobs)))
         self.assertGreater(selected['A', 'GD'], .00011)
         self.assertGreater(selected['A', 'Adam'], .00011)

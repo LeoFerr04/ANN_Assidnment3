@@ -139,7 +139,7 @@ def plot_bank_checks(frame):
     contact = frame.pdays.eq(-1)
     bars = axes[1].bar(['Never (−1)', 'Previous'], [contact.sum(), (~contact).sum()], color=COLORS[:2])
     axes[1].bar_label(bars, padding=2)
-    axes[1].set(ylim=(0, len(frame) * 1.1), title='pdays', ylabel='Clients / records')
+    axes[1].set(ylim=(0, len(frame) * 1.1), title='pdays', ylabel='Records')
     _draw_box(axes[2], 0, frame.balance.dropna(), COLORS[2])
     axes[2].set(xticks=[], ylabel='Balance (EUR)', title='Tukey outliers')
     return fig
@@ -167,6 +167,7 @@ def correlated_pairs(frame, minimum=0.8):
     """Ordena os pares únicos com correlação absoluta pelo menos igual ao mínimo."""
     corr = frame.select_dtypes('number').corr()
     pairs = corr.where(np.triu(np.ones(corr.shape, dtype=bool), 1)).stack()
+    pairs.index.names = ['first', 'second']
     return pairs[pairs.abs() >= minimum].sort_values(key=abs, ascending=False).rename('r').reset_index()
 
 
@@ -225,9 +226,9 @@ def plot_training(runs, architecture, axis='epoch_equivalents'):
                 continue
             q = history_quantiles(group, key, axis)
             # O piso só afeta a representação de perdas exatamente nulas.
-            ax.plot(q[axis], q['median'].clip(lower=1e-15), color=COLORS[i], label=algorithm)
+            ax.step(q[axis], q['median'].clip(lower=1e-15), color=COLORS[i], label=algorithm, where='post')
             ax.fill_between(q[axis], q.q1.clip(lower=1e-15), q.q3.clip(lower=1e-15),
-                            color=COLORS[i], alpha=.16)
+                            color=COLORS[i], alpha=.16, step='post')
         ax.set(yscale='log', title='Training' if key == 'train_loss' else 'Validation',
                xlabel='Epoch-equivalents' if axis == 'epoch_equivalents' else 'Elapsed time (s)',
                ylabel='Cross-entropy')

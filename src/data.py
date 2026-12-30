@@ -1,6 +1,6 @@
 """Leitura, auditoria, partições e preparação dos dados do Assignment 3."""
 
-from itertools import combinations
+from itertools import combinations, product
 
 import numpy as np
 import pandas as pd
@@ -25,8 +25,8 @@ CLASS_NAMES = {'bank': ['No', 'Yes'], 'ctg': ['Normal', 'Suspect', 'Pathologic']
 def load_bank(path='data/bank.csv'):
     """Lê a amostra Bank e devolve as 16 colunas para EDA e y inteiro (n,)."""
     frame = pd.read_csv(path, sep=';')
-    if set(frame) != set(BANK_NUMERIC + list(BANK_LEVELS) + ['y']):
-        raise ValueError('Unexpected bank.csv columns')
+    if len(frame) != 4521 or set(frame) != set(BANK_NUMERIC + list(BANK_LEVELS) + ['y']):
+        raise ValueError('Expected the 4,521-row bank.csv sample and its original columns')
     y = frame.pop('y').map({'no': 0, 'yes': 1})
     if y.isna().any():
         raise ValueError('Missing or invalid bank target')
@@ -47,7 +47,7 @@ def load_ctg(path='data/CTG.xls', return_ids=False):
     y = sheet.loc[valid, 45].to_numpy(dtype=np.int64) - 1
     raw = raw.loc[raw.NSP.isin([1, 2, 3])].reset_index(drop=True)
     # Conferir a ordem dos segmentos antes de associar os identificadores.
-    if (len(frame) != 2126 or len(raw) != len(frame)
+    if (len(frame) != 2126 or len(raw) != len(frame) or (raw.e <= raw.b).any()
             or not np.array_equal(raw.NSP, y + 1)
             or not np.array_equal(raw[['b', 'e']], sheet.loc[valid, [0, 1]])):
         raise ValueError('Invalid or misaligned CTG segments')
@@ -128,7 +128,10 @@ def recording_overlap(ids, parts):
 
 def _check_partition(parts, expected):
     """Exige cobertura exata dos índices, sem repetições."""
-    actual = np.concatenate(list(parts.values()))
+    arrays = [np.asarray(idx) for idx in parts.values()]
+    if any(idx.ndim != 1 or not idx.size or idx.dtype.kind not in 'iu' for idx in arrays):
+        raise ValueError('Expected non-empty vectors of integer positions')
+    actual = np.concatenate(arrays)
     if len(np.unique(actual)) != len(actual) or not np.array_equal(np.sort(actual), np.sort(expected)):
         raise ValueError('Missing, overlapping or unexpected indices')
 
@@ -264,11 +267,17 @@ def prepare_fold(train, validation, *, dataset):
 
 def prepare_split(frame, y, parts, dataset):
     """Prepara treino e validação. O teste fica de fora até à avaliação final."""
+    if set(parts) not in ({'train', 'validation'}, {'train', 'validation', 'test'}):
+        raise ValueError('Expected a training fold or the full split')
     tr, va = parts['train'], parts['validation']
+    used = np.union1d(tr, va)
+    if (len(frame) != len(y) or np.size(y) != len(y)
+            or np.any((used < 0) | (used >= len(y)))):
+        raise ValueError('Rows, labels and positions must agree')
     if 'test' in parts:
         _check_partition(parts, np.arange(len(y)))
     else:
-        _check_partition(parts, np.union1d(tr, va))
+        _check_partition(parts, used)
     state = fit_preprocessor(frame.iloc[tr], dataset)
     labels = np.asarray(y).ravel()
     k = len(CLASS_NAMES[dataset])
@@ -282,8 +291,6 @@ def prepare_split(frame, y, parts, dataset):
 
 def study_plan(dataset, budget=500, selected=None):
     """Prepara as configurações por execução, sem treinar nem aceder ao teste."""
-    from itertools import product
-
     if dataset not in CLASS_NAMES or budget < 1:
         raise ValueError('Invalid dataset or budget')
     hidden = {'A': (10,), 'B': (100,), 'C': (10,) * 10}
@@ -332,7 +339,9 @@ def select_learning_rates(runs):
     table['ce'] = ce.where(~table.failed & np.isfinite(ce), np.inf)
     # Ponderar pelo número de exemplos validados, tal como em tuning.py.
     if 'n_validation' in table:
-        sizes = table.n_validation
+        # Uma execução falhada pode não ter chegado à validação.
+        sizes = table.n_validation.mask(table.failed & table.n_validation.isna(), 1)
+        table['n_validation'] = sizes
         if not (np.isfinite(sizes) & (sizes > 0) & (sizes % 1 == 0)).all():
             raise ValueError('Invalid validation fold sizes')
         table['ce'] *= sizes
@@ -387,6 +396,9 @@ def prepare_test(frame, y, parts, state, *, decisions_fixed=False):
     """Transforma o teste uma única vez para partilha pelos modelos já fixados."""
     if not decisions_fixed:
         raise ValueError('Freeze preprocessing, models, epochs and thresholds first')
+    if (len(frame) != len(y) or np.size(y) != len(y)
+            or set(parts) != {'train', 'validation', 'test'}):
+        raise ValueError('Expected matching rows, labels and a full split')
     _check_partition(parts, np.arange(len(y)))
     idx = parts['test']
-    return {'X': transform(frame.iloc[idx], state), 'y': np.asarray(y)[idx]}
+    return {'X': transform(frame.iloc[idx], state), 'y': np.asarray(y).ravel()[idx]}
