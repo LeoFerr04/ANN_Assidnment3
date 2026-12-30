@@ -270,3 +270,106 @@ def prepare_split(frame, y, parts, dataset):
         result[name] = {'X': transform(frame.iloc[idx], state), 'y': target,
                         'Y': target[:, None].astype(float) if k == 2 else np.eye(k)[target]}
     return result
+
+
+def study_plan(dataset, budget=500, selected=None):
+    """Prepara as configurações por execução, sem treinar nem aceder ao teste."""
+    from itertools import product
+
+    if dataset not in CLASS_NAMES or budget < 1:
+        raise ValueError('Invalid dataset or budget')
+    hidden = {'A': (10,), 'B': (100,), 'C': (10,) * 10}
+    grids = {'GD': np.logspace(-4, -1, 6), 'Adam': np.logspace(-5, -2, 6)}
+    common = {'dataset': dataset, 'budget': budget, 'max_epochs': budget,
+              'activation': 'tanh', 'init': 'Xavier',
+              'output': 'sigmoid' if dataset == 'bank' else 'softmax',
+              'split_seed': 42, 'restore': 'min_validation_loss'}
+    options = {'GD': {'batch_size': 32},
+               'Adam': {'batch_size': 32, 'beta1': .9, 'beta2': .999, 'epsilon': 1e-8},
+               'BFGS': {'batch_size': None, 'alpha0': 1., 'rho': .5, 'c1': 1e-4,
+                        'max_backtracks': 39, 'grad_tol': 1e-8, 'max_iter': budget}}
+    plan = {'tuning': [], 'final': [], 'imbalance': []}
+    for arch, layers in hidden.items():
+        for algorithm, opt in options.items():
+            base = {**common, **opt, 'architecture': arch, 'hidden': layers, 'algorithm': algorithm}
+            rate = None
+            if algorithm in grids:
+                for lr, seed, fold in product(grids[algorithm], range(31, 36), range(5)):
+                    plan['tuning'].append({**base, 'phase': 'tuning', 'seed': seed, 'fold': fold,
+                                           'learning_rate': float(lr), 'weighted': False})
+                if selected is not None:
+                    rate = selected[arch, algorithm]
+                    if not np.any(np.isclose(rate, grids[algorithm], rtol=1e-12, atol=0)):
+                        raise ValueError('Learning rate outside grid')
+            for seed in range(1, 31):
+                # Reinicializar com a mesma semente e camadas em cada algoritmo.
+                job = {**base, 'seed': seed, 'fold': None, 'learning_rate': rate}
+                plan['final'].append({**job, 'phase': 'final', 'weighted': False})
+                if algorithm == 'Adam':
+                    plan['imbalance'].append({**job, 'phase': 'imbalance', 'weighted': True})
+    return plan
+
+
+def select_learning_rates(runs):
+    """Minimiza a mediana das cinco médias de CE nos folds da mesma semente."""
+    table = pd.DataFrame(runs)
+    if table.empty or set(table.phase) != {'tuning'} or table.dataset.nunique() != 1:
+        raise ValueError('Expected tuning runs for one dataset')
+    keys = ['architecture', 'algorithm', 'learning_rate', 'seed', 'fold']
+    expected = pd.DataFrame(study_plan(table.dataset.iloc[0])['tuning'])
+    if not table.set_index(keys).index.sort_values().equals(expected.set_index(keys).index.sort_values()):
+        raise ValueError('Incomplete, duplicate or unexpected tuning jobs')
+    # Uma falha penaliza toda a repetição. Não se escolhe pela sobrevivência seletiva.
+    ce = pd.to_numeric(table.validation_ce, errors='coerce')
+    table['ce'] = ce.where(~table.failed & np.isfinite(ce), np.inf)
+    # Ponderar pelo número de exemplos validados, tal como em tuning.py.
+    if 'n_validation' in table:
+        sizes = table.n_validation
+        if not (np.isfinite(sizes) & (sizes > 0) & (sizes % 1 == 0)).all():
+            raise ValueError('Invalid validation fold sizes')
+        table['ce'] *= sizes
+        sums = table.groupby(keys[:-1])[['ce', 'n_validation']].sum()
+        means = sums.ce / sums.n_validation
+    else:
+        means = table.groupby(keys[:-1]).ce.mean()
+    medians = means.groupby(level=keys[:3]).median()
+    selected = {}
+    for pair, group in medians.groupby(level=keys[:2]):
+        if not np.isfinite(group.min()):
+            raise ValueError(f'No reliable learning rate for {pair}')
+        selected[pair] = float(group.idxmin()[2])
+    return selected, medians.rename('median_validation_ce').reset_index()
+
+
+def _json_value(value):
+    """Converte matrizes e escalares NumPy para JSON, incluindo falhas numéricas."""
+    if isinstance(value, dict):
+        return {key: _json_value(v) for key, v in value.items()}
+    if isinstance(value, (tuple, list)):
+        return [_json_value(v) for v in value]
+    if isinstance(value, np.ndarray):
+        return _json_value(value.tolist())
+    if isinstance(value, np.generic):
+        return _json_value(value.item())
+    if isinstance(value, float) and not np.isfinite(value):
+        return None
+    return value
+
+
+def encode_runs(runs):
+    """Produz texto JSON comprimido para imprimir integralmente num output Jupyter."""
+    import base64
+    import gzip
+    import json
+
+    payload = json.dumps(_json_value(runs), allow_nan=False, separators=(',', ':'))
+    return base64.b64encode(gzip.compress(payload.encode(), mtime=0)).decode('ascii')
+
+
+def decode_runs(text):
+    """Recupera os registos, com listas em vez de arrays, a partir de um output."""
+    import base64
+    import gzip
+    import json
+
+    return json.loads(gzip.decompress(base64.b64decode(text)))

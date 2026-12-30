@@ -171,3 +171,62 @@ def evaluate(y, probabilities, threshold=0.5, logits=None):
     if logits is not None:
         result['cross_entropy'] = logit_cross_entropy(y, logits)
     return result
+
+
+def validation_record(job, history, seconds, gradient_evaluations, y_validation=None,
+                      probabilities=None, weights=None, failure=None, diverged=False):
+    """Guarda uma execução e fixa decisões usando as previsões do melhor estado."""
+    # Os otimizadores devolvem val_loss e podem terminar com falha parcial.
+    if 'validation_loss' not in history and 'val_loss' in history:
+        history = {**history, 'validation_loss': history['val_loss']}
+    diverged = diverged or history.get('diverged', False)
+    if history.get('failed') and not failure:
+        failure = history.get('status') or 'optimizer_failed'
+    record = {**job, 'history': history, 'seconds': float(seconds),
+              'gradient_evaluations': gradient_evaluations, 'class_weights': weights,
+              'failed': bool(failure or diverged), 'failure': failure, 'diverged': bool(diverged),
+              'best_epoch': None, 'validation_ce': np.inf, 'threshold': None, 'metrics': {}}
+    if y_validation is not None:
+        record['n_validation'] = len(y_validation)
+    if record['failed']:
+        return record
+    if job['weighted'] != (weights is not None):
+        raise ValueError('Inconsistent class weights')
+    if job['learning_rate'] is None and job['algorithm'] != 'BFGS':
+        raise ValueError('Set learning rate before training')
+    cost = np.asarray(history['epoch_equivalents'], dtype=float)
+    loss = np.asarray(history['validation_loss'], dtype=float)
+    required = ['train_loss', 'validation_loss', 'epoch_equivalents']
+    if 'validation_macro_f1' in history:
+        required.append('validation_macro_f1')
+    for name in required:
+        values = np.asarray(history[name], dtype=float)
+        if values.shape != cost.shape or not np.isfinite(values).all():
+            raise ValueError('Invalid history, record failed runs explicitly')
+    if (cost.ndim != 1 or not cost.size or cost[0] < 0 or np.any(np.diff(cost) <= 0)
+            or cost[-1] > job['budget'] + 1e-9):
+        raise ValueError('Invalid cumulative epoch-equivalents')
+    best = int(loss.argmin())
+    record['best_epoch'] = best
+    record['best_cost'] = cost[best]
+    record['validation_ce'] = loss[best]
+    if 'validation_macro_f1' in history:
+        record['validation_macro_f1'] = history['validation_macro_f1'][best]
+    if probabilities is not None:
+        record['validation_metrics'] = evaluate(y_validation, probabilities)
+        record['validation_macro_f1'] = record['validation_metrics']['macro_f1']
+    if job['dataset'] == 'bank' and job['phase'] != 'tuning':
+        record['threshold'] = select_threshold(y_validation, probabilities)
+    return record
+
+
+def score_frozen_run(record, y, probabilities, logits, *, decisions_fixed=False):
+    """Guarda uma avaliação final da rede e reutiliza as previsões nos dois limiares."""
+    if (not decisions_fixed or record['phase'] == 'tuning' or record['failed']
+            or record['metrics']):
+        raise ValueError('Requires a successful, frozen and previously unscored final run')
+    results = {'default': evaluate(y, probabilities, logits=logits)}
+    if record['dataset'] == 'bank':
+        results['tuned'] = evaluate(y, probabilities, record['threshold'], logits)
+        record['scores'] = np.asarray(probabilities).ravel().copy()
+    record['metrics'] = results
