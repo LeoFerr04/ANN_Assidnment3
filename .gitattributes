@@ -1,0 +1,3 @@
+# Keep the original UCI data bytes; the integrity tests verify SHA-256.
+data/bank.csv -text
+data/CTG.xls binary

@@ -3,3 +3,6 @@ __pycache__/
 .venv/
 venv/
 .ipynb_checkpoints/
+
+# Local experiment checkpoints, figures and outputs (not source code).
+/results/

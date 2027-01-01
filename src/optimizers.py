@@ -8,7 +8,8 @@ from time import perf_counter
 
 import numpy as np
 
-from .network import loss, loss_grad
+from .network import loss, loss_grad, predict_proba
+from .metrics import classification_metrics
 
 
 def _positive_int(value, name):
@@ -24,6 +25,13 @@ def _positive_float(value, name):
     if not np.isfinite(value) or value <= 0:
         raise ValueError(f"{name} must be finite and positive")
     return value
+
+
+def _validation_f1(theta, layers, X, y, task):
+    """Macro-F1 at the fixed 0.5/argmax rule, never at a tuned threshold."""
+    p = predict_proba(theta, layers, X, task)
+    pred = (p >= 0.5).astype(int) if task == "binary" else np.argmax(p, axis=1)
+    return float(classification_metrics(y, pred, 2 if task == "binary" else layers[-1])["macro_f1"])
 
 
 def _setup(theta0, layers, Xtr, Ytr, Xva, Yva, task, opts):
@@ -50,16 +58,20 @@ def _setup(theta0, layers, Xtr, Ytr, Xva, Yva, task, opts):
         "gradient_calls": 0, "iterations": 0,
         "status": "budget_exhausted", "failed": False, "diverged": False,
     }
+    if opts.get("track_validation_f1", False):
+        hist["validation_macro_f1"] = [_validation_f1(theta, layers, Xva, Yva, task)]
     return theta, Xtr, Ytr, Xva, Yva, weights, opts, budget, hist
 
 
-def _record(hist, cost, train_ce, val_ce, start, accepted=True):
+def _record(hist, cost, train_ce, val_ce, start, accepted=True, val_f1=None):
     """Append one training observation and track the epoch-equivalent cost."""
     hist["epoch_equivalents"].append(float(cost))
     hist["train_loss"].append(float(train_ce))
     hist["val_loss"].append(float(val_ce))
     hist["elapsed_seconds"].append(perf_counter() - start)
     hist["accepted"].append(bool(accepted))
+    if "validation_macro_f1" in hist:
+        hist["validation_macro_f1"].append(float(hist["validation_macro_f1"][-1] if val_f1 is None else val_f1))
 
 
 def _select(theta, best, hist, val_ce, cost):
@@ -126,7 +138,8 @@ def _train_minibatch(theta0, layers, Xtr, Ytr, Xva, Yva, task, opts, method):
             hist["iterations"] = updates
             _finish(hist, start, seen / n, "numerical_failure", True, True)
             return best, hist
-        _record(hist, epoch, train_ce, val_ce, start)
+        val_f1 = _validation_f1(theta, layers, Xva, Yva, task) if "validation_macro_f1" in hist else None
+        _record(hist, epoch, train_ce, val_ce, start, val_f1=val_f1)
         best = _select(theta, best, hist, val_ce, epoch)
     hist["iterations"] = updates
     _finish(hist, start, seen / n, "budget_exhausted")
@@ -254,7 +267,8 @@ def train_bfgs(theta0, layers, Xtr, Ytr, Xva, Yva, task, opts=None):
         theta, f, g = candidate, ft, gt
         train_ce, val_ce = f, next_val
         hist["iterations"] += 1
-        _record(hist, cost, train_ce, val_ce, start)
+        val_f1 = _validation_f1(theta, layers, Xva, Yva, task) if "validation_macro_f1" in hist else None
+        _record(hist, cost, train_ce, val_ce, start, val_f1=val_f1)
         best = _select(theta, best, hist, val_ce, cost)
         if np.linalg.norm(s) <= step_tol * (1 + np.linalg.norm(theta)):
             status = "step_tolerance"
