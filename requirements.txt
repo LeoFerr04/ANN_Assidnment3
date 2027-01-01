@@ -3,3 +3,5 @@ pandas
 xlrd
 matplotlib
 scikit-learn
+ipykernel
+nbconvert
